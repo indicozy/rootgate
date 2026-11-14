@@ -302,9 +302,11 @@ func (d *Daemon) exec(w *writer, m proto.Msg, stdin []byte, argv []string, files
 			env = append(env, k+"="+v)
 		}
 	}
+	// argv[0] is the name the caller wrote, the one classification saw: a multi-call binary
+	// dispatches on it. Path is the verified file that runs.
 	cmd := &exec.Cmd{
 		Path:       path,
-		Args:       append([]string{path}, argv[1:]...),
+		Args:       append([]string{m.Argv[0]}, argv[1:]...),
 		ExtraFiles: files,
 		Dir:        m.Cwd,
 		Env:        env,

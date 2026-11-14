@@ -102,7 +102,7 @@ func (p *Policy) ClassifyIn(argv []string, home, cwd string) (Tier, *Pattern) {
 	}
 	// a wrapped command is at best tier 2: wrappers are stripped for tier-3 detection only
 	wrapped := len(norm) != len(argv)
-	if dangerous(norm) {
+	if dangerous(norm) || targetDangerous(norm) {
 		return TierAlwaysAsk, nil
 	}
 	for i := range p.NeverPromote {
@@ -364,6 +364,38 @@ var interpreter = regexp.MustCompile(`^(python|perl|ruby|php|node|lua|bash|sh|zs
 var launchers = []string{
 	"nohup", "chroot", "xargs", "flock", "systemd-run", "script", "watch", "nsenter", "unshare",
 	"setpriv", "runuser", "doas", "busybox", "strace", "ltrace", "time",
+}
+
+// multiCall are binaries that run a different program depending on the name they were started under.
+var multiCall = map[string]bool{"busybox": true, "toybox": true, "coreutils": true}
+
+// targetName is the basename of the file a command name runs, after symlinks ("" if it runs none).
+func targetName(name string) string {
+	p := name
+	if !strings.Contains(name, "/") {
+		p = ResolveBare(name)
+	}
+	if p == "" || !filepath.IsAbs(p) {
+		return ""
+	}
+	return filepath.Base(resolve(p))
+}
+
+// targetDangerous classifies the file a name runs, not only the name: a link to a multi-call
+// binary, to a wrapper, or to a dangerous program is dangerous as that program would be. argv
+// is normalized (wrappers stripped), so argv[0] is not a wrapper by name.
+func targetDangerous(argv []string) bool {
+	tb := targetName(argv[0])
+	if tb == "" {
+		return false
+	}
+	if multiCall[tb] {
+		return true
+	}
+	if _, isWrap, _ := wrapperSkip(tb, argv[1:]); isWrap {
+		return true
+	}
+	return dangerous(append([]string{tb}, argv[1:]...))
 }
 
 // dangerous is the built-in tier 3 floor: it holds even if the policy file is edited.
