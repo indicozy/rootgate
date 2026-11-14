@@ -93,3 +93,7 @@ commit. The constant is compiled in, so a change needs a rebuild and reinstall.
 segment (after env assignments and wrappers) and tells Claude to use `rootgate` instead. It has no exceptions: a power-mode script also goes through `rootgate`.
 
 Tests: `make test` (Go with `-race`, `python3 -m unittest discover -s desk`, `python3 -m unittest discover -s hooks`).
+
+## License
+
+MIT, see LICENSE.
