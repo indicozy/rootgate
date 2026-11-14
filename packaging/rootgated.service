@@ -1,0 +1,18 @@
+[Unit]
+Description=rootgate: approved root commands for the owner's sessions
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/rootgated
+ExecReload=/bin/kill -HUP $MAINPID
+RuntimeDirectory=rootgate
+RuntimeDirectoryMode=0755
+LogsDirectory=rootgate
+Restart=on-failure
+# A restart of the daemon must not kill root commands that are running: only the main process stops.
+KillMode=process
+ProtectHome=no
+
+[Install]
+WantedBy=multi-user.target

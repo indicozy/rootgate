@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""rootgate-desk: the desk approver for rootgated.
+
+Connects to the approver socket as channel "desk", reports X idle time and screen lock state every
+few seconds, and shows a small always-on-top window per prompt with the buttons the prompt allows.
+Nothing here is privileged. Approval from the same user's session is accepted by design
+(see Limits in the README).
+"""
+import ctypes
+import ctypes.util
+import json
+import os
+import shlex
+import socket
+import sys
+import time
+import unicodedata
+
+SOCK_DEFAULT = "/run/rootgate/approver.sock"
+LOCK_PROCS = {"i3lock", "xsecurelock", "xscreensaver-lock"}
+PRESENCE_EVERY_S = 5
+RECONNECT_EVERY_S = 5
+LABELS = {"once": "Allow once", "always": "Allow always", "deny": "Deny"}
+HIDDEN_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Co", "Cs"}
+ARG_WRAP = 80        # an argument longer than this puts each argument on its own line
+ONE_LINE_MAX = 100   # a command longer than this is shown one argument per line
+TOTAL_MAX = 2000     # the shown command never exceeds this many characters
+STDIN_SHOW_MAX = 65536  # stdin characters the dialog can display; more is said to be not fully shown
+TRUNCATED_MARKER = "TRUNCATED \u2014 deny unless sure"
+
+
+# ---- pure logic (tested without a display) -------------------------------------------------
+
+def shell_quote(argv):
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+def visible(s):
+    """Show s exactly as it is: hidden and format characters (bidi overrides, zero-width
+    spaces, controls, newlines, private use, surrogates) and backslashes become \\uXXXX, so the
+    dialog cannot show one command while another runs."""
+    out = []
+    for ch in str(s):
+        if ch == "\\":
+            out.append("\\\\")
+        elif unicodedata.category(ch) in HIDDEN_CATEGORIES:
+            out.append("\\u%04x" % ord(ch) if ord(ch) <= 0xFFFF else "\\U%08x" % ord(ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def visible_text(s):
+    """Like visible(), but keeps line breaks: a multi-line payload has to stay readable."""
+    return "".join(ch if ch == "\n" else visible(ch) for ch in str(s))
+
+
+# A new prompt ignores clicks for this long, so a click meant for a previous dialog cannot land on it.
+GUARD_S = 1.0
+
+
+# Prompt windows stack in the bottom-right corner of the primary monitor's workarea (above i3bar).
+PLACE_MARGIN = 16
+PLACE_GAP = 8
+
+
+def stack_positions(workarea, heights, margin=PLACE_MARGIN, gap=PLACE_GAP):
+    """Corners for stacked prompt windows, as south-east gravity points (the window's bottom-right
+    corner). workarea is (x, y, width, height); heights are oldest first, so the newest (last) sits
+    in the bottom-right corner, and each older one sits `gap` pixels above the one after it.
+    Returns the corners in the same order as heights."""
+    x, y, w, h = workarea
+    right = x + w - margin
+    cur = y + h - margin
+    corners = [None] * len(heights)
+    for i in range(len(heights) - 1, -1, -1):
+        corners[i] = (right, cur)
+        cur = cur - heights[i] - gap
+    return corners
+
+
+def window_title(model):
+    """Every prompt window's title starts with rootgate, so i3 can match it (for_window)."""
+    return "rootgate: request %s" % (model.get("id"),)
+
+
+def primary_workarea():
+    """(x, y, width, height) of the primary monitor's workarea; monitor 0 if none is primary."""
+    from gi.repository import Gdk
+    display = Gdk.Display.get_default()
+    if display is None:
+        return (0, 0, 1920, 1080)
+    mon = display.get_primary_monitor() or display.get_monitor(0)
+    if mon is None:
+        return (0, 0, 1920, 1080)
+    r = mon.get_workarea()
+    return (r.x, r.y, r.width, r.height)
+
+
+def guard_open(created, now):
+    """True once a prompt created at `created` (seconds) may take a click at `now`."""
+    return now - created >= GUARD_S
+
+
+def build_model(msg):
+    """Turn a prompt message into what the window shows. Every text field is visible()-escaped."""
+    tier = msg.get("tier")
+    argv = [str(a) for a in (msg.get("argv") or [])]
+    always = msg.get("always_pattern") or ""
+    refused = msg.get("always_refused_reason") or ""
+    # Allow always is always listed; it is sensitive only when there is a pattern to allow
+    buttons = ["once", "always", "deny"]
+    if tier == 3:
+        label = "⚠ Always asks"
+        warning = ("⚠ %s can do lasting damage; it is never allowed as always."
+                   % (os.path.basename(argv[0]) if argv else "this command"))
+        always_text = None
+        always_enabled = False
+        always_reason = refused or "this kind of command always asks"
+    else:
+        label = "Ask"
+        warning = None
+        always_enabled = bool(always)
+        always_text = ("Allow always adds: " + always) if always else None
+        always_reason = None if always else (refused or "Allow always is not offered for this command")
+    if always_text is not None:
+        always_text = visible(always_text)
+    if always_reason is not None:
+        always_reason = visible(always_reason)
+    stdin_header = stdin_view = stdin_not_shown = None
+    if msg.get("stdin_present"):
+        size = int(msg.get("stdin_size") or 0)
+        raw = str(msg.get("stdin_text") or "")[:STDIN_SHOW_MAX]
+        shown = len(raw.encode("utf-8"))
+        stdin_header = "stdin: %d bytes, sha256 %s" % (size, visible(msg.get("stdin_sha256") or ""))
+        stdin_view = visible_text(raw)
+        if shown < size:
+            stdin_not_shown = "STDIN NOT FULLY SHOWN: %d of %d bytes" % (shown, size)
+    joined = visible(shell_quote(argv))
+    truncated = len(joined) > TOTAL_MAX
+    if truncated:
+        joined = joined[:TOTAL_MAX]
+    if truncated:
+        # the daemon refuses commands this long; if one gets here anyway, only Deny is offered
+        buttons = ["deny"]
+        always_text = None
+        always_enabled = False
+        always_reason = "the command is too long to show"
+    if len(joined) > ONE_LINE_MAX or any(len(a) > ARG_WRAP for a in argv):
+        lines = [visible(shlex.quote(argv[0]))] if argv else []
+        lines += [visible(shlex.quote(a)) for a in argv[1:]]
+        lines = [l[:TOTAL_MAX] for l in lines]
+    else:
+        lines = [joined]
+    scripts = []
+    for sc in msg.get("scripts") or []:
+        text = str(sc.get("text") or "")[:STDIN_SHOW_MAX]
+        scripts.append({
+            "header": "script %s: %d bytes, sha256 %s" % (
+                visible(sc.get("path") or ""), int(sc.get("size") or 0), visible(sc.get("sha256") or "")),
+            "view": visible_text(text),
+        })
+    return {
+        "scripts": scripts,
+        "id": msg.get("id"),
+        "tier": tier,
+        "tier_label": label,
+        "command": joined,
+        "command_lines": lines,
+        "truncated": truncated,
+        "truncated_marker": TRUNCATED_MARKER if truncated else None,
+        "cwd": visible(msg.get("cwd") or ""),
+        "asker": visible(msg.get("asker") or ""),
+        "buttons": buttons,
+        "always_enabled": always_enabled,
+        "always_reason": always_reason,
+        "always_text": always_text,
+        "warning": warning,
+        "stdin_header": stdin_header,
+        "stdin_view": stdin_view,
+        "stdin_not_shown": stdin_not_shown,
+    }
+
+
+def is_locked(comms):
+    """comms: iterable of process names (from /proc/*/comm)."""
+    return any(c in LOCK_PROCS for c in comms)
+
+
+def read_comms():
+    out = []
+    try:
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                try:
+                    with open("/proc/%s/comm" % name) as f:
+                        out.append(f.read().strip())
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def encode(msg):
+    return (json.dumps(msg, separators=(",", ":")) + "\n").encode()
+
+
+def split_lines(buf):
+    """Return (complete decoded messages, leftover bytes)."""
+    msgs = []
+    while True:
+        i = buf.find(b"\n")
+        if i < 0:
+            return msgs, buf
+        line, buf = buf[:i], buf[i + 1:]
+        if line.strip():
+            try:
+                msgs.append(json.loads(line))
+            except ValueError:
+                pass
+
+
+def presence_msg(idle_s, locked):
+    return {"type": "presence", "idle_s": int(idle_s), "locked": bool(locked)}
+
+
+# ---- X idle time (XScreenSaver extension, called through ctypes) -------------------------------------------
+
+class _XInfo(ctypes.Structure):
+    _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                ("til", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("mask", ctypes.c_ulong)]
+
+
+class XIdle:
+    def __init__(self):
+        self.display = None
+        self.x = self.xss = None
+        try:
+            self.x = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
+            self.xss = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xss"))
+        except OSError:
+            return
+        self.x.XOpenDisplay.restype = ctypes.c_void_p
+        self.x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(_XInfo)
+        self.xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XInfo)]
+
+    def seconds(self):
+        """Idle seconds, or None when there is no X display."""
+        if self.x is None:
+            return None
+        if self.display is None:
+            os.environ.setdefault("DISPLAY", ":0")
+            self.display = self.x.XOpenDisplay(None)
+            if not self.display:
+                self.display = None
+                return None
+        info = self.xss.XScreenSaverAllocInfo()
+        self.xss.XScreenSaverQueryInfo(self.display, self.x.XDefaultRootWindow(self.display), info)
+        return info.contents.idle // 1000
+
+
+# ---- GTK window and client (need a display) ---------------------------------------------------
+
+def make_window(model, on_answer):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    w = Gtk.Window(title=window_title(model))
+    w.set_keep_above(True)
+    w.set_accept_focus(False)          # never take focus from the window the owner is typing in
+    w.set_focus_on_map(False)
+    w.set_type_hint(Gdk.WindowTypeHint.DIALOG)   # i3 floats dialogs
+    w.set_gravity(Gdk.Gravity.SOUTH_EAST)        # move() places the bottom-right corner
+    w.set_border_width(12)
+    w.set_default_size(480, -1)
+    box = Gtk.VBox(spacing=8)
+
+    def esc(s):
+        return GLib.markup_escape_text(s or "")
+
+    head = Gtk.Label()
+    head.set_markup("<b>%s</b>  request %s" % (esc(model["tier_label"]), esc(str(model["id"]))))
+    head.set_xalign(0)
+    box.pack_start(head, False, False, 0)
+    for line in model["command_lines"]:
+        cmd = Gtk.Label()
+        cmd.set_markup("<tt>%s</tt>" % esc(line))
+        cmd.set_line_wrap(True)
+        cmd.set_selectable(True)
+        cmd.set_xalign(0)
+        box.pack_start(cmd, False, False, 0)
+    if model["stdin_header"]:
+        hdr = Gtk.Label()
+        hdr.set_markup("<b>%s</b>" % esc(model["stdin_header"]))
+        hdr.set_xalign(0)
+        box.pack_start(hdr, False, False, 0)
+        view = Gtk.TextView()
+        view.set_editable(False)
+        view.set_cursor_visible(False)
+        view.set_monospace(True)
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        view.get_buffer().set_text(model["stdin_view"] or "")
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_size_request(-1, 180)
+        scroll.add(view)
+        box.pack_start(scroll, True, True, 0)
+        if model["stdin_not_shown"]:
+            red = Gtk.Label()
+            red.set_markup('<span foreground="red"><b>%s</b></span>' % esc(model["stdin_not_shown"]))
+            red.set_xalign(0)
+            box.pack_start(red, False, False, 0)
+    for sc in model["scripts"]:
+        hdr = Gtk.Label()
+        hdr.set_markup("<b>%s</b>" % esc(sc["header"]))
+        hdr.set_xalign(0)
+        box.pack_start(hdr, False, False, 0)
+        sview = Gtk.TextView()
+        sview.set_editable(False)
+        sview.set_cursor_visible(False)
+        sview.set_monospace(True)
+        sview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sview.get_buffer().set_text(sc["view"])
+        sscroll = Gtk.ScrolledWindow()
+        sscroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sscroll.set_size_request(-1, 180)
+        sscroll.add(sview)
+        box.pack_start(sscroll, True, True, 0)
+    if model["truncated_marker"]:
+        mark = Gtk.Label()
+        mark.set_markup('<span foreground="red"><b>%s</b></span>' % esc(model["truncated_marker"]))
+        mark.set_xalign(0)
+        box.pack_start(mark, False, False, 0)
+    for text in (model["cwd"] and "in " + model["cwd"], model["asker"] and "from " + model["asker"],
+                 model["always_text"], model["warning"]):
+        if text:
+            lab = Gtk.Label(label=text)
+            lab.set_line_wrap(True)
+            lab.set_xalign(0)
+            box.pack_start(lab, False, False, 0)
+    row = Gtk.HBox(spacing=6)
+    row.set_homogeneous(True)
+    created = time.monotonic()
+    buttons = []
+
+    def click(name):
+        # a click inside the guard period is dropped, whatever the button's state says
+        if guard_open(created, time.monotonic()):
+            on_answer(model["id"], name)
+
+    for name in model["buttons"]:
+        b = Gtk.Button(label=LABELS[name])
+        b.set_can_default(False)       # no default button: a stray Enter cannot approve
+        b.set_sensitive(False)         # insensitive until the guard period is over
+        b.connect("clicked", lambda _b, n=name: click(n))
+        row.pack_start(b, True, True, 0)
+        buttons.append((b, name))
+    box.pack_start(row, False, False, 0)
+    if model["always_reason"] and not model["always_enabled"]:
+        why = Gtk.Label()
+        why.set_markup("<i>%s</i>" % esc("Allow always: " + model["always_reason"]))
+        why.set_line_wrap(True)
+        why.set_xalign(0)
+        box.pack_start(why, False, False, 0)
+
+    def enable():
+        for b, name in buttons:
+            b.set_sensitive(name != "always" or model["always_enabled"])
+        return False
+
+    GLib.timeout_add(int(GUARD_S * 1000), enable)
+    w.add(box)
+    w.show_all()
+    return w
+
+
+class Desk:
+    def __init__(self, sock_path):
+        self.path = sock_path
+        self.sock = None
+        self.buf = b""
+        self.windows = {}
+        self.order = []          # prompt ids, oldest first
+        self.xidle = XIdle()
+
+    def start(self):
+        from gi.repository import GLib
+        self.GLib = GLib
+        GLib.timeout_add_seconds(PRESENCE_EVERY_S, self.tick)
+        self.tick()
+
+    def tick(self):
+        if self.sock is None:
+            self.connect()
+        if self.sock is not None:
+            idle = self.xidle.seconds()
+            if idle is not None:
+                self.send(presence_msg(idle, is_locked(read_comms())))
+        return True
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(self.path)
+        except OSError:
+            s.close()
+            return
+        self.sock = s
+        self.buf = b""
+        self.send({"type": "hello", "channel": "desk"})
+        self.GLib.io_add_watch(s, self.GLib.IO_IN | self.GLib.IO_HUP | self.GLib.IO_ERR, self.on_io)
+
+    def send(self, msg):
+        if self.sock is None:
+            return False
+        try:
+            self.sock.sendall(encode(msg))
+            return True
+        except OSError:
+            self.drop()
+            return False
+
+    def on_io(self, src, cond):
+        if self.sock is None or cond & (self.GLib.IO_HUP | self.GLib.IO_ERR):
+            self.drop()
+            return False
+        try:
+            data = self.sock.recv(65536)
+        except OSError:
+            data = b""
+        if not data:
+            self.drop()
+            return False
+        msgs, self.buf = split_lines(self.buf + data)
+        for m in msgs:
+            self.dispatch(m)
+        return True
+
+    def dispatch(self, m):
+        t = m.get("type")
+        if t == "prompt":
+            if m.get("id") not in self.windows:
+                w = make_window(build_model(m), self.answer)
+                self.windows[m["id"]] = w
+                self.order.append(m["id"])
+                w.connect("size-allocate", lambda *_a: self.restack())
+                self.GLib.idle_add(self.restack)
+        elif t == "withdraw":
+            self.close(m.get("id"))
+        elif t == "ack" and not m.get("ok", True):
+            print("rootgate-desk: answer refused: %s" % m.get("error", ""), file=sys.stderr)
+
+    def answer(self, req_id, name):
+        self.send({"type": "answer", "id": req_id, "answer": name})
+        self.close(req_id)
+
+    def close(self, req_id):
+        w = self.windows.pop(req_id, None)
+        if req_id in self.order:
+            self.order.remove(req_id)
+        if w is not None:
+            w.destroy()
+            self.restack()
+
+    def restack(self):
+        """Place every open prompt at the bottom-right, newest lowest. Runs on size changes too,
+        so the real heights are used."""
+        ids = [i for i in self.order if i in self.windows]
+        if not ids:
+            return False
+        heights = [self.windows[i].get_size()[1] for i in ids]
+        for i, (x, y) in zip(ids, stack_positions(primary_workarea(), heights)):
+            self.windows[i].move(x, y)
+        return False
+
+    def drop(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self.buf = b""
+        for rid in list(self.windows):
+            self.close(rid)
+
+
+def main():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib
+    path = os.environ.get("ROOTGATE_APPROVER_SOCKET", SOCK_DEFAULT)
+    desk = Desk(path)
+    desk.start()
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

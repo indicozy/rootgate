@@ -1,0 +1,52 @@
+# rootgate policy. Root-owned, mode 644. Edit with `sudoedit /etc/rootgate/policy.toml`, then `rootgate reload`.
+#
+# always        tier 1: runs at once, no prompt.
+# never_promote tier 3: asks every time, never "Allow always".
+# deny          refused outright.
+#
+# Classification: deny, then built-in tier 3 (rm -r, dd, mkfs, shells with -c/-e, sudo/su, ...),
+# then never_promote, then always (trusted command paths only), else tier 2 (ask, can learn).
+# Patterns: literal words, <pkg> <unit> <mode> <any> <path:GLOB>, and <...>... for one or more.
+
+always = [
+  "powermode silent",
+  "powermode default",
+  "powermode status",
+]
+
+never_promote = [
+  "rm -rf <any>...",
+  "rm -fr <any>...",
+  "rm -r <any>...",
+  "rm -R <any>...",
+  "dd <any>...",
+  "mkfs* <any>...",
+  "bash -c <any>...",
+  "sh -c <any>...",
+  "zsh -c <any>...",
+  "python3 -c <any>...",
+  "perl -e <any>...",
+  "sudo <any>...",
+  "su <any>...",
+  "pkexec <any>...",
+  "passwd <any>...",
+  "usermod <any>...",
+  "visudo <any>...",
+  "chown -R <any>...",
+  "chmod -R <any>...",
+  "systemctl <any> rootgated",
+  "systemctl <any> rootgated.service",
+  "powermode turbo",
+  "tee <path:/etc/sudoers*>...",
+  "tee <path:/etc/sudoers.d/**>...",
+  "tee <path:/etc/shadow>",
+  "tee <path:/etc/rootgate/**>...",
+  "cp <any>... <path:/etc/rootgate/**>",
+  "cp <any>... <path:/etc/sudoers*>",
+  "cp <any>... <path:/etc/sudoers.d/**>",
+  "mv <any>... <path:/etc/rootgate/**>",
+  "curl <any>...",
+  "wget <any>...",
+]
+
+deny = []
