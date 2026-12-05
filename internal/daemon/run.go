@@ -127,7 +127,7 @@ func (d *Daemon) run(c net.Conn, dec *proto.Decoder, w *writer, pid int, m proto
 		ans, ch, err := d.brk.Ask(ctx, broker.Prompt{
 			AlwaysRefusedReason: reason,
 			ID:                  id, Tier: int(tier), Argv: m.Argv, Cwd: m.Cwd, Asker: peer.Asker(chain), AlwaysPattern: raw,
-			Stdin: sinfo, Scripts: scriptInfos(scripts),
+			Stdin: sinfo, Scripts: scriptInfos(scripts), UserPaths: policy.UserPaths(m.Argv, m.Cwd),
 		})
 		if err != nil {
 			switch {

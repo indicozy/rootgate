@@ -3,7 +3,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sys
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -22,7 +25,7 @@ desk = load_desk()
 
 def prompt(tier, always="", argv=("dnf", "install", "ripgrep")):
     return {"type": "prompt", "id": 42, "tier": tier, "argv": list(argv),
-            "cwd": "/home/user/Documents/projects/myproject", "asker": "myproject / claude",
+            "cwd": "/home/owner/Documents/projects/myproject", "asker": "myproject / claude",
             "always_pattern": always}
 
 
@@ -54,7 +57,7 @@ class ModelTests(unittest.TestCase):
     def test_model_shows_command_cwd_and_asker(self):
         m = desk.build_model(prompt(2, "dnf install <pkg>..."))
         self.assertEqual(m["command"], "dnf install ripgrep")
-        self.assertEqual(m["cwd"], "/home/user/Documents/projects/myproject")
+        self.assertEqual(m["cwd"], "/home/owner/Documents/projects/myproject")
         self.assertEqual(m["asker"], "myproject / claude")
         self.assertEqual(m["id"], 42)
 
@@ -255,34 +258,262 @@ class ClickGuardTests(unittest.TestCase):
         self.assertTrue(desk.guard_open(10.0, 12.5))
 
 
+class RestackGuardTests(unittest.TestCase):
+    """A window that moves under the pointer must not take a click meant for what was there before."""
+
+    def test_moved_windows_are_the_ones_whose_corner_changed(self):
+        self.assertEqual(desk.moved_ids({1: (0, 0), 2: (5, 5)}, {1: (0, 0), 2: (5, 9)}), [2])
+
+    def test_a_new_window_counts_as_moved(self):
+        self.assertEqual(desk.moved_ids({}, {7: (3, 4)}), [7])
+
+    def test_unchanged_layout_moves_nothing(self):
+        self.assertEqual(desk.moved_ids({1: (0, 0)}, {1: (0, 0)}), [])
+
+    def test_moved_window_guard_is_rearmed(self):
+        guards = {1: desk.ClickGuard(10.0), 2: desk.ClickGuard(10.0)}
+        desk.rearm_moved(guards, [1], 20.0)
+        self.assertFalse(guards[1].open(20.5))
+        self.assertTrue(guards[1].open(21.0))
+        # a window that did not move keeps its original guard
+        self.assertTrue(guards[2].open(20.5))
+
+    def test_click_guard_checks_the_current_timestamp(self):
+        g = desk.ClickGuard(10.0)
+        self.assertTrue(g.open(11.0))
+        g.rearm(20.0)
+        self.assertFalse(g.open(20.5))
+        self.assertTrue(g.open(21.0))
+
+    def test_pointer_inside_a_rect(self):
+        self.assertTrue(desk.pointer_in_rects((50, 50), [(0, 0, 100, 100)]))
+        self.assertTrue(desk.pointer_in_rects((0, 0), [(0, 0, 100, 100)]))
+
+    def test_pointer_outside_or_unknown(self):
+        self.assertFalse(desk.pointer_in_rects((100, 50), [(0, 0, 100, 100)]))  # right edge is outside
+        self.assertFalse(desk.pointer_in_rects((50, 50), []))
+        self.assertFalse(desk.pointer_in_rects(None, [(0, 0, 100, 100)]))
+
+    def test_restack_waits_while_pointer_is_inside_a_moving_window(self):
+        self.assertTrue(desk.should_defer_restack(True, 0.0))
+        self.assertTrue(desk.should_defer_restack(True, 0.5))
+
+    def test_restack_does_not_wait_once_pointer_leaves_or_time_is_up(self):
+        self.assertFalse(desk.should_defer_restack(False, 0.1))
+        self.assertFalse(desk.should_defer_restack(True, desk.RESTACK_DEFER_S))
+
+
+class FakeFrameWindow:
+    """Stands in for Gtk.Window: client size, position and an optional GdkWindow with frame extents."""
+    def __init__(self, client, pos=(0, 0), frame=None):
+        self.client, self.pos, self.frame = client, pos, frame
+
+    def get_size(self):
+        return self.client
+
+    def get_position(self):
+        return self.pos
+
+    def get_window(self):
+        return None if self.frame is None else self._gdk()
+
+    def _gdk(self):
+        frame = self.frame
+
+        class Gdk:
+            def get_frame_extents(self):
+                return type("R", (), dict(zip(("x", "y", "width", "height"), frame)))
+        return Gdk()
+
+
+class FrameSizeTests(unittest.TestCase):
+    def test_frame_extents_bigger_than_client_are_used(self):
+        win = FakeFrameWindow((480, 200), pos=(1400, 900), frame=(1400, 880, 480, 230))
+        self.assertEqual(desk.frame_size(win), (480, 230))
+        self.assertEqual(desk.frame_rect(win), (1400, 880, 480, 230))
+
+    def test_without_gdkwindow_client_size_is_used(self):
+        win = FakeFrameWindow((480, 200), pos=(1400, 900))
+        self.assertEqual(desk.frame_size(win), (480, 200))
+        self.assertEqual(desk.frame_rect(win), (1400, 900, 480, 200))
+
+    def test_extents_smaller_than_client_fall_back(self):
+        win = FakeFrameWindow((480, 200), pos=(1400, 900), frame=(0, 0, 10, 10))
+        self.assertEqual(desk.frame_size(win), (480, 200))
+
+
+class I3WorkareaTests(unittest.TestCase):
+    MON = (0, 0, 2560, 1440)
+
+    def ws(self, rect, visible=True):
+        return {"visible": visible, "rect": dict(zip(("x", "y", "width", "height"), rect))}
+
+    def test_visible_workspace_on_monitor_gives_its_rect(self):
+        wss = [self.ws((0, 0, 2560, 1418))]
+        self.assertEqual(desk.i3_workarea(wss, self.MON), (0, 0, 2560, 1418))
+
+    def test_invisible_workspace_is_ignored(self):
+        wss = [self.ws((0, 0, 2560, 1418), visible=False), self.ws((0, 0, 2560, 1400))]
+        self.assertEqual(desk.i3_workarea(wss, self.MON), (0, 0, 2560, 1400))
+
+    def test_workspace_on_another_monitor_is_ignored(self):
+        wss = [self.ws((2560, 0, 1280, 1024))]
+        self.assertIsNone(desk.i3_workarea(wss, self.MON))
+
+    def test_empty_list_gives_none(self):
+        self.assertIsNone(desk.i3_workarea([], self.MON))
+
+
 class PlacementTests(unittest.TestCase):
-    """Bottom-right stacking on the primary monitor's workarea; positions are SE-gravity corners."""
+    """Bottom-right stacking on the primary monitor's workarea; positions are top-left points, since
+    i3 ignores south-east gravity. Windows are 480 px wide unless a test says otherwise."""
     WA = (0, 0, 1920, 1080)
+    # x of a 480 px wide window: 1920 - 16 margin - 480
+    X = 1424
 
     def test_single_window_bottom_right_with_margin(self):
-        self.assertEqual(desk.stack_positions(self.WA, [100]), [(1904, 1064)])
+        # top-left y = 1080 - 16 - 100
+        self.assertEqual(desk.stack_positions(self.WA, [(480, 100)]), [(self.X, 964)])
 
     def test_newest_at_bottom_older_above_with_gap(self):
-        # heights oldest first: the last one is the newest and sits at the bottom
-        self.assertEqual(desk.stack_positions(self.WA, [100, 50]), [(1904, 1006), (1904, 1064)])
+        # sizes oldest first: the last one is the newest and sits at the bottom
+        self.assertEqual(desk.stack_positions(self.WA, [(480, 100), (480, 50)]),
+                         [(self.X, 906), (self.X, 1014)])
 
     def test_three_stack(self):
-        # newest (30) at 1064; 50 sits 30 + gap above it at 1026; 100 at 968
-        self.assertEqual(desk.stack_positions(self.WA, [100, 50, 30]),
-                         [(1904, 968), (1904, 1026), (1904, 1064)])
+        # newest (30 tall) at y 1034; 50 tall sits 8 px above it at 976; 100 tall at 868
+        self.assertEqual(desk.stack_positions(self.WA, [(480, 100), (480, 50), (480, 30)]),
+                         [(self.X, 868), (self.X, 976), (self.X, 1034)])
+
+    def test_different_widths_stay_right_aligned(self):
+        # each window's right edge sits 16 px from the workarea edge, whatever its width
+        self.assertEqual(desk.stack_positions(self.WA, [(300, 100), (480, 50)]),
+                         [(1604, 906), (self.X, 1014)])
 
     def test_restack_after_one_closes(self):
-        self.assertEqual(desk.stack_positions(self.WA, [50]), [(1904, 1064)])
+        self.assertEqual(desk.stack_positions(self.WA, [(480, 50)]), [(self.X, 1014)])
 
     def test_workarea_offset_keeps_above_i3bar(self):
         # i3bar takes 30 px at the bottom: the workarea ends above it
-        self.assertEqual(desk.stack_positions((0, 0, 1920, 1050), [100]), [(1904, 1034)])
+        self.assertEqual(desk.stack_positions((0, 0, 1920, 1050), [(480, 100)]), [(self.X, 934)])
 
     def test_secondary_monitor_offset(self):
-        self.assertEqual(desk.stack_positions((1920, 0, 1280, 1024), [100]), [(3184, 1008)])
+        # workarea (1920, 0, 1280, 1024): right edge 3184 - 480 = 2704; bottom 1024 - 16 - 100 = 908
+        self.assertEqual(desk.stack_positions((1920, 0, 1280, 1024), [(480, 100)]), [(2704, 908)])
 
     def test_empty(self):
         self.assertEqual(desk.stack_positions(self.WA, []), [])
+
+    def test_stack_never_goes_above_workarea_top(self):
+        # three 500 px windows in 1080 px: the unclamped oldest would sit at y -456
+        points = desk.stack_positions(self.WA, [(480, 500)] * 3)
+        self.assertEqual(len(points), 3)
+        for x, y in points:
+            self.assertGreaterEqual(y, self.WA[1])
+        # the newest keeps its bottom-right place
+        self.assertEqual(points[2], (self.X, 1080 - 16 - 500))
+
+    def test_clamp_respects_workarea_offset(self):
+        wa = (1920, 30, 1280, 1000)
+        points = desk.stack_positions(wa, [(480, 500)] * 3)
+        for x, y in points:
+            self.assertGreaterEqual(y, 30)
+
+    def test_every_window_fits_inside_workarea(self):
+        workareas = [self.WA, (0, 0, 1920, 1050), (1920, 0, 1280, 1024)]
+        stacks = [[(480, 100)], [(480, 100), (300, 50), (480, 30)], [(640, 400)] * 2]
+        for wa in workareas:
+            wx, wy, ww, wh = wa
+            for sizes in stacks:
+                points = desk.stack_positions(wa, sizes)
+                self.assertEqual(len(points), len(sizes))
+                for (x, y), (w, h) in zip(points, sizes):
+                    self.assertGreaterEqual(x, wx)
+                    self.assertGreaterEqual(y, wy)
+                    self.assertLessEqual(x + w, wx + ww)
+                    self.assertLessEqual(y + h, wy + wh)
+
+
+class WorkareaCacheTests(unittest.TestCase):
+    """primary_workarea caches the i3 answer for WORKAREA_CACHE_S; GTK and subprocess are faked."""
+
+    def setUp(self):
+        desk._workarea_cache = None
+        self.runs = 0
+        self.i3_out = b'[{"visible": true, "rect": {"x": 0, "y": 0, "width": 2560, "height": 1418}}]'
+
+        def fake_run(*args, **kwargs):
+            self.runs += 1
+            return types.SimpleNamespace(stdout=self.i3_out)
+
+        gi = mock.MagicMock()
+        geom = types.SimpleNamespace(x=0, y=0, width=2560, height=1440)
+        gi.repository.Gdk.Display.get_default.return_value.get_primary_monitor.return_value.get_geometry.return_value = geom
+        gi.repository.Gdk.Display.get_default.return_value.get_primary_monitor.return_value.get_workarea.return_value = \
+            types.SimpleNamespace(x=0, y=0, width=2560, height=1400)
+        patches = [
+            mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": gi.repository}),
+            mock.patch.object(desk.subprocess, "run", side_effect=fake_run),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(setattr, desk, "_workarea_cache", None)
+
+    def test_two_calls_within_one_second_run_i3_once(self):
+        self.assertEqual(desk.primary_workarea(), (0, 0, 2560, 1418))
+        self.assertEqual(desk.primary_workarea(), (0, 0, 2560, 1418))
+        self.assertEqual(self.runs, 1)
+
+    def test_cache_expires_after_one_second(self):
+        desk.primary_workarea()
+        stamp, rect = desk._workarea_cache
+        desk._workarea_cache = (stamp - desk.WORKAREA_CACHE_S - 0.01, rect)
+        desk.primary_workarea()
+        self.assertEqual(self.runs, 2)
+
+    def test_non_dict_json_falls_back_to_gdk_workarea(self):
+        self.i3_out = b"[1, 2]"
+        self.assertEqual(desk.primary_workarea(), (0, 0, 2560, 1400))
+        self.assertEqual(self.runs, 1)
+
+
+class UserPathsDisplayTests(unittest.TestCase):
+    """Paths a session can change are listed under a red warning, escaped like everything else."""
+    WARNING = ("\u26a0 paths in folders the session controls: it could redirect these while the command "
+               "runs \u2014 this is root on anything")
+
+    def test_user_paths_listed_with_red_warning(self):
+        msg = prompt(2, "", argv=("cp", "-r", "tree", "out"))
+        msg["user_paths"] = ["/home/x/tree", "/home/x/out"]
+        m = desk.build_model(msg)
+        self.assertEqual(m["user_paths"], ["/home/x/tree", "/home/x/out"])
+        self.assertEqual(m["user_paths_warning"], self.WARNING)
+
+    def test_no_user_paths_no_warning(self):
+        m = desk.build_model(prompt(2, "", argv=("echo", "hi")))
+        self.assertEqual(m["user_paths"], [])
+        self.assertIsNone(m["user_paths_warning"])
+
+    def test_user_paths_escaped(self):
+        msg = prompt(2, "", argv=("cp", "a", "b"))
+        msg["user_paths"] = ["/home/x/a\u202eb"]
+        m = desk.build_model(msg)
+        self.assertNotIn("\u202e", m["user_paths"][0])
+        self.assertIn("\\u202e", m["user_paths"][0])
+
+
+class HiddenMarkTests(unittest.TestCase):
+    def test_combining_and_enclosing_marks_escaped(self):
+        for ch in ("\u0301", "\u20dd"):
+            out = desk.visible("e" + ch)
+            self.assertNotIn(ch, out)
+            self.assertIn("\\u%04x" % ord(ch), out)
+
+    def test_tier3_warning_label_is_escaped(self):
+        m = desk.build_model(prompt(3, "", argv=("rm\u202e", "x")))
+        self.assertNotIn("\u202e", m["warning"])
+        self.assertIn("\\u202e", m["warning"])
 
 
 class TitleTests(unittest.TestCase):

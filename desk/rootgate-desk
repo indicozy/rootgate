@@ -4,7 +4,7 @@
 Connects to the approver socket as channel "desk", reports X idle time and screen lock state every
 few seconds, and shows a small always-on-top window per prompt with the buttons the prompt allows.
 Nothing here is privileged. Approval from the same user's session is accepted by design
-(see Limits in the README).
+(see the design spec: the owner accepted that limit).
 """
 import ctypes
 import ctypes.util
@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import socket
+import subprocess
 import sys
 import time
 import unicodedata
@@ -21,12 +22,14 @@ LOCK_PROCS = {"i3lock", "xsecurelock", "xscreensaver-lock"}
 PRESENCE_EVERY_S = 5
 RECONNECT_EVERY_S = 5
 LABELS = {"once": "Allow once", "always": "Allow always", "deny": "Deny"}
-HIDDEN_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Co", "Cs"}
+HIDDEN_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Mn", "Me"}
 ARG_WRAP = 80        # an argument longer than this puts each argument on its own line
 ONE_LINE_MAX = 100   # a command longer than this is shown one argument per line
 TOTAL_MAX = 2000     # the shown command never exceeds this many characters
 STDIN_SHOW_MAX = 65536  # stdin characters the dialog can display; more is said to be not fully shown
 TRUNCATED_MARKER = "TRUNCATED \u2014 deny unless sure"
+USER_PATHS_WARNING = ("\u26a0 paths in folders the session controls: it could redirect these while the command "
+                      "runs \u2014 this is root on anything")
 
 
 # ---- pure logic (tested without a display) -------------------------------------------------
@@ -58,25 +61,34 @@ def visible_text(s):
 # A new prompt ignores clicks for this long, so a click meant for a previous dialog cannot land on it.
 GUARD_S = 1.0
 
+# A restack that would move a window the pointer is inside waits, polling every RESTACK_RETRY_MS, for at
+# most RESTACK_DEFER_S seconds; after that it moves anyway, and the moved windows' guards are re-armed.
+RESTACK_DEFER_S = 1.0
+RESTACK_RETRY_MS = 100
+
 
 # Prompt windows stack in the bottom-right corner of the primary monitor's workarea (above i3bar).
 PLACE_MARGIN = 16
 PLACE_GAP = 8
 
 
-def stack_positions(workarea, heights, margin=PLACE_MARGIN, gap=PLACE_GAP):
-    """Corners for stacked prompt windows, as south-east gravity points (the window's bottom-right
-    corner). workarea is (x, y, width, height); heights are oldest first, so the newest (last) sits
-    in the bottom-right corner, and each older one sits `gap` pixels above the one after it.
-    Returns the corners in the same order as heights."""
+def stack_positions(workarea, sizes, margin=PLACE_MARGIN, gap=PLACE_GAP):
+    """Top-left points for stacked prompt windows, for Gtk.Window.move() with the default gravity
+    (i3 ignores south-east gravity, so the point is always the window's top-left corner).
+    workarea is (x, y, width, height); sizes is a list of (width, height), oldest first. The newest
+    (last) sits in the bottom-right corner, and each older one sits `gap` pixels above the one after it.
+    Returns the top-left (x, y) of each window, in the same order as sizes."""
     x, y, w, h = workarea
     right = x + w - margin
     cur = y + h - margin
-    corners = [None] * len(heights)
-    for i in range(len(heights) - 1, -1, -1):
-        corners[i] = (right, cur)
-        cur = cur - heights[i] - gap
-    return corners
+    points = [None] * len(sizes)
+    for i in range(len(sizes) - 1, -1, -1):
+        width, height = sizes[i]
+        cur = cur - height
+        # Never above the workarea top: with too many tall prompts the oldest ones overlap instead.
+        points[i] = (right - width, max(cur, y))
+        cur = cur - gap
+    return points
 
 
 def window_title(model):
@@ -84,8 +96,43 @@ def window_title(model):
     return "rootgate: request %s" % (model.get("id"),)
 
 
+def i3_workarea(workspaces, monitor):
+    """(x, y, width, height) of the visible workspace on `monitor` (x, y, width, height), from the parsed
+    output of `i3-msg -t get_workspaces`. i3 does not set _NET_WORKAREA, so this is the area that
+    excludes the docked i3bar. None if no visible workspace's top-left lies inside the monitor."""
+    mx, my, mw, mh = monitor
+    for ws in workspaces:
+        if not ws.get("visible"):
+            continue
+        r = ws.get("rect") or {}
+        x, y = r.get("x"), r.get("y")
+        if x is None or y is None:
+            continue
+        if mx <= x < mx + mw and my <= y < my + mh:
+            return (r["x"], r["y"], r["width"], r["height"])
+    return None
+
+
+# primary_workarea runs i3-msg on every restack (100 ms retries included), so its answer is cached.
+WORKAREA_CACHE_S = 1.0
+_workarea_cache = None  # (time.monotonic() stamp, rect) of the last i3 query
+
+
 def primary_workarea():
-    """(x, y, width, height) of the primary monitor's workarea; monitor 0 if none is primary."""
+    """(x, y, width, height) of the primary monitor's workarea; monitor 0 if none is primary.
+    Under i3 the area comes from i3's visible workspace; otherwise from GDK's workarea."""
+    global _workarea_cache
+    now = time.monotonic()
+    if _workarea_cache is not None and now - _workarea_cache[0] < WORKAREA_CACHE_S:
+        return _workarea_cache[1]
+    rect = _primary_workarea_uncached()
+    _workarea_cache = (now, rect)
+    return rect
+
+
+def _primary_workarea_uncached():
+    import gi
+    gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk
     display = Gdk.Display.get_default()
     if display is None:
@@ -93,6 +140,14 @@ def primary_workarea():
     mon = display.get_primary_monitor() or display.get_monitor(0)
     if mon is None:
         return (0, 0, 1920, 1080)
+    g = mon.get_geometry()
+    try:
+        out = subprocess.run(["i3-msg", "-t", "get_workspaces"], capture_output=True, timeout=2)
+        rect = i3_workarea(json.loads(out.stdout), (g.x, g.y, g.width, g.height))
+        if rect is not None:
+            return rect
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        pass
     r = mon.get_workarea()
     return (r.x, r.y, r.width, r.height)
 
@@ -100,6 +155,76 @@ def primary_workarea():
 def guard_open(created, now):
     """True once a prompt created at `created` (seconds) may take a click at `now`."""
     return now - created >= GUARD_S
+
+
+class ClickGuard:
+    """The click guard of one prompt window. It is re-armed each time the window moves, so a click
+    meant for whatever was under the pointer before cannot land on the window now there."""
+
+    def __init__(self, created):
+        self.created = created
+
+    def rearm(self, now):
+        self.created = now
+
+    def open(self, now):
+        return guard_open(self.created, now)
+
+
+def frame_rect(win):
+    """(x, y, width, height) of the window's frame: the client plus the title bar and border that i3
+    adds. move() places the frame, so stacking must use it. Falls back to the client rect when the
+    GdkWindow is missing or reports an extent smaller than the client (not framed yet)."""
+    cw, ch = win.get_size()
+    x, y = win.get_position()
+    gw = win.get_window()
+    if gw is not None:
+        r = gw.get_frame_extents()
+        if r.width >= cw and r.height >= ch:
+            return (r.x, r.y, r.width, r.height)
+    return (x, y, cw, ch)
+
+
+def frame_size(win):
+    """(width, height) of the window's frame, see frame_rect()."""
+    return frame_rect(win)[2:]
+
+
+def moved_ids(prev, targets):
+    """Ids of the windows whose corner differs from the one last applied (prev), in targets' order.
+    A window never placed before counts as moved."""
+    return [i for i in targets if prev.get(i) != targets[i]]
+
+
+def rearm_moved(guards, moved, now):
+    """Re-arm the click guard of every window that moved. Returns the ids re-armed."""
+    for i in moved:
+        guards[i].rearm(now)
+    return list(moved)
+
+
+def pointer_in_rects(pointer, rects):
+    """True when pointer (x, y) is inside any rect (x, y, width, height); None means unknown."""
+    if pointer is None:
+        return False
+    px, py = pointer
+    return any(x <= px < x + w and y <= py < y + h for x, y, w, h in rects)
+
+
+def should_defer_restack(pointer_inside, waited):
+    """A restack that would move a window under the pointer waits, for at most RESTACK_DEFER_S."""
+    return pointer_inside and waited < RESTACK_DEFER_S
+
+
+def pointer_position():
+    """(x, y) of the pointer on the root window, or None when there is no display."""
+    from gi.repository import Gdk
+    display = Gdk.Display.get_default()
+    seat = display.get_default_seat() if display is not None else None
+    if seat is None:
+        return None
+    pos = seat.get_pointer().get_position()   # (screen, x, y)
+    return (pos[-2], pos[-1])
 
 
 def build_model(msg):
@@ -112,8 +237,8 @@ def build_model(msg):
     buttons = ["once", "always", "deny"]
     if tier == 3:
         label = "⚠ Always asks"
-        warning = ("⚠ %s can do lasting damage; it is never allowed as always."
-                   % (os.path.basename(argv[0]) if argv else "this command"))
+        warning = visible("⚠ %s can do lasting damage; it is never allowed as always."
+                          % (os.path.basename(argv[0]) if argv else "this command"))
         always_text = None
         always_enabled = False
         always_reason = refused or "this kind of command always asks"
@@ -160,8 +285,11 @@ def build_model(msg):
                 visible(sc.get("path") or ""), int(sc.get("size") or 0), visible(sc.get("sha256") or "")),
             "view": visible_text(text),
         })
+    user_paths = [visible(str(p)) for p in (msg.get("user_paths") or [])]
     return {
         "scripts": scripts,
+        "user_paths": user_paths,
+        "user_paths_warning": USER_PATHS_WARNING if user_paths else None,
         "id": msg.get("id"),
         "tier": tier,
         "tier_label": label,
@@ -225,7 +353,7 @@ def presence_msg(idle_s, locked):
     return {"type": "presence", "idle_s": int(idle_s), "locked": bool(locked)}
 
 
-# ---- X idle time (XScreenSaver extension, called through ctypes) -------------------------------------------
+# ---- X idle time (same method as ~/.local/bin/x-idle) -------------------------------------------
 
 class _XInfo(ctypes.Structure):
     _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
@@ -265,7 +393,7 @@ class XIdle:
 
 # ---- GTK window and client (need a display) ---------------------------------------------------
 
-def make_window(model, on_answer):
+def make_window(model, on_answer, guard):
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
@@ -276,7 +404,6 @@ def make_window(model, on_answer):
     w.set_accept_focus(False)          # never take focus from the window the owner is typing in
     w.set_focus_on_map(False)
     w.set_type_hint(Gdk.WindowTypeHint.DIALOG)   # i3 floats dialogs
-    w.set_gravity(Gdk.Gravity.SOUTH_EAST)        # move() places the bottom-right corner
     w.set_border_width(12)
     w.set_default_size(480, -1)
     box = Gtk.VBox(spacing=8)
@@ -295,6 +422,19 @@ def make_window(model, on_answer):
         cmd.set_selectable(True)
         cmd.set_xalign(0)
         box.pack_start(cmd, False, False, 0)
+    if model["user_paths_warning"]:
+        red = Gtk.Label()
+        red.set_markup('<span foreground="red"><b>%s</b></span>' % esc(model["user_paths_warning"]))
+        red.set_line_wrap(True)
+        red.set_xalign(0)
+        box.pack_start(red, False, False, 0)
+        for p in model["user_paths"]:
+            pl = Gtk.Label()
+            pl.set_markup("<tt>%s</tt>" % esc(p))
+            pl.set_selectable(True)
+            pl.set_line_wrap(True)
+            pl.set_xalign(0)
+            box.pack_start(pl, False, False, 0)
     if model["stdin_header"]:
         hdr = Gtk.Label()
         hdr.set_markup("<b>%s</b>" % esc(model["stdin_header"]))
@@ -346,12 +486,11 @@ def make_window(model, on_answer):
             box.pack_start(lab, False, False, 0)
     row = Gtk.HBox(spacing=6)
     row.set_homogeneous(True)
-    created = time.monotonic()
     buttons = []
 
     def click(name):
-        # a click inside the guard period is dropped, whatever the button's state says
-        if guard_open(created, time.monotonic()):
+        # a click while the guard is closed is dropped, whatever the button's state says
+        if guard.open(time.monotonic()):
             on_answer(model["id"], name)
 
     for name in model["buttons"]:
@@ -370,14 +509,22 @@ def make_window(model, on_answer):
         box.pack_start(why, False, False, 0)
 
     def enable():
+        if not guard.open(time.monotonic()):
+            return True        # re-armed since this timer started: keep waiting
         for b, name in buttons:
             b.set_sensitive(name != "always" or model["always_enabled"])
         return False
 
-    GLib.timeout_add(int(GUARD_S * 1000), enable)
+    def arm():
+        # insensitive for the guard period, from now (creation, or the window moved)
+        for b, _name in buttons:
+            b.set_sensitive(False)
+        GLib.timeout_add(int(GUARD_S * 1000), enable)
+
     w.add(box)
     w.show_all()
-    return w
+    arm()
+    return w, arm
 
 
 class Desk:
@@ -386,7 +533,12 @@ class Desk:
         self.sock = None
         self.buf = b""
         self.windows = {}
+        self.arms = {}           # prompt id -> re-arm function of its click guard
+        self.guards = {}         # prompt id -> ClickGuard
+        self.corners = {}        # prompt id -> top-left point last applied by restack()
         self.order = []          # prompt ids, oldest first
+        self.defer_started = None
+        self.defer_timer = None
         self.xidle = XIdle()
 
     def start(self):
@@ -446,15 +598,26 @@ class Desk:
         t = m.get("type")
         if t == "prompt":
             if m.get("id") not in self.windows:
-                w = make_window(build_model(m), self.answer)
+                guard = ClickGuard(time.monotonic())
+                w, arm = make_window(build_model(m), self.answer, guard)
                 self.windows[m["id"]] = w
+                self.arms[m["id"]] = arm
+                self.guards[m["id"]] = guard
                 self.order.append(m["id"])
                 w.connect("size-allocate", lambda *_a: self.restack())
+                # i3 reparents the window and adds its frame after the first allocation: restack again
+                # when the client is configured. Targets that did not change move nothing (moved_ids).
+                w.connect("configure-event", self.on_configure)
                 self.GLib.idle_add(self.restack)
         elif t == "withdraw":
             self.close(m.get("id"))
         elif t == "ack" and not m.get("ok", True):
             print("rootgate-desk: answer refused: %s" % m.get("error", ""), file=sys.stderr)
+
+    def on_configure(self, *_a):
+        """Schedule a restack after a configure; returning False lets GTK keep handling the event."""
+        self.GLib.idle_add(self.restack)
+        return False
 
     def answer(self, req_id, name):
         self.send({"type": "answer", "id": req_id, "answer": name})
@@ -462,6 +625,9 @@ class Desk:
 
     def close(self, req_id):
         w = self.windows.pop(req_id, None)
+        self.arms.pop(req_id, None)
+        self.guards.pop(req_id, None)
+        self.corners.pop(req_id, None)
         if req_id in self.order:
             self.order.remove(req_id)
         if w is not None:
@@ -469,14 +635,41 @@ class Desk:
             self.restack()
 
     def restack(self):
-        """Place every open prompt at the bottom-right, newest lowest. Runs on size changes too,
-        so the real heights are used."""
+        """Place every open prompt at the bottom-right, newest lowest. Runs on size changes too, so the
+        real heights are used. A window that would move while the pointer is inside it waits for the
+        pointer to leave (at most RESTACK_DEFER_S). Each window that moves gets its click guard re-armed,
+        so its buttons are insensitive again until the guard period is over."""
         ids = [i for i in self.order if i in self.windows]
         if not ids:
+            self.defer_started = None
             return False
-        heights = [self.windows[i].get_size()[1] for i in ids]
-        for i, (x, y) in zip(ids, stack_positions(primary_workarea(), heights)):
-            self.windows[i].move(x, y)
+        sizes = [frame_size(self.windows[i]) for i in ids]
+        targets = dict(zip(ids, stack_positions(primary_workarea(), sizes)))
+        moved = moved_ids(self.corners, targets)
+        if not moved:
+            self.defer_started = None
+            return False
+        rects = [frame_rect(self.windows[i]) for i in moved]
+        now = time.monotonic()
+        if self.defer_started is None:
+            self.defer_started = now
+        inside = pointer_in_rects(pointer_position(), rects)
+        if should_defer_restack(inside, now - self.defer_started):
+            if self.defer_timer is None:
+                self.defer_timer = self.GLib.timeout_add(RESTACK_RETRY_MS, self.retry_restack)
+            return False
+        self.defer_started = None
+        for i in moved:
+            self.windows[i].move(*targets[i])
+            self.corners[i] = targets[i]
+        rearm_moved(self.guards, moved, now)
+        for i in moved:
+            self.arms[i]()
+        return False
+
+    def retry_restack(self):
+        self.defer_timer = None
+        self.restack()
         return False
 
     def drop(self):

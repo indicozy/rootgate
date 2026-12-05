@@ -2,6 +2,8 @@ package policy
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -63,9 +65,25 @@ func checkOption(base, opt string) error {
 	return fmt.Errorf("option %s can change what %s does; it can't be allowed always", shown, base)
 }
 
+// pkgNameOK refuses a package operand that could mean a path rather than a package: "." and "..",
+// and any entry in the request's working directory (lstat, so a symlink or a directory counts). An
+// empty cwd has no entries to look at, so only the names are checked.
+func pkgNameOK(a, cwd string) error {
+	if a == "." || a == ".." {
+		return fmt.Errorf("%q is a directory, not a package name", a)
+	}
+	if cwd != "" {
+		if _, err := os.Lstat(filepath.Join(cwd, a)); err == nil || !os.IsNotExist(err) {
+			return fmt.Errorf("%q names an entry in the working directory, so it could mean that file", a)
+		}
+	}
+	return nil
+}
+
 // tableWords keeps the words of a table command after its name: leading options as they are, the
-// subcommand, then its operands by the verb's kind. args is argv without the command name.
-func tableWords(base string, args []string) ([]Word, error) {
+// subcommand, then its operands by the verb's kind. args is argv without the command name, and cwd
+// is the request's working directory.
+func tableWords(base string, args []string, cwd string) ([]Word, error) {
 	var words []Word
 	i := 0
 	for i < len(args) && strings.HasPrefix(args[i], "-") {
@@ -112,6 +130,9 @@ func tableWords(base string, args []string) ([]Word, error) {
 		case verbPackages:
 			if !rePkg.MatchString(a) || strings.Contains(a, "/") || packageFileSuffix(a) {
 				return nil, fmt.Errorf("%q is not a package name", a)
+			}
+			if err := pkgNameOK(a, cwd); err != nil {
+				return nil, err
 			}
 			if !prevPkg {
 				words = append(words, Word{kind: kPkg, variadic: true})

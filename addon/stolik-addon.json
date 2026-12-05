@@ -1,0 +1,8 @@
+{
+  "name": "rootgate",
+  "version": "1.0.0",
+  "protocol": 2,
+  "command": ["python3", "main.py"],
+  "provides": [],
+  "access": ["messages.send"]
+}

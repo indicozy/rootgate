@@ -1,5 +1,5 @@
-// Package broker routes approval prompts to approver clients (the desk dialog, later Telegram)
-// and collects the answer. First answer wins; every other approver is told to withdraw.
+// Package broker sends approval prompts to every approver client (the desk dialog, Telegram)
+// at once and collects the answer. First answer wins; every other approver is told to withdraw.
 package broker
 
 import (
@@ -60,6 +60,8 @@ type Prompt struct {
 	Scripts       []proto.ScriptInfo
 	// AlwaysRefusedReason is set when there is no always pattern: why not
 	AlwaysRefusedReason string
+	// UserPaths are path operands a non-root user can change; the approver is warned about them
+	UserPaths []string
 }
 
 type approver struct {
@@ -86,8 +88,9 @@ type pending struct {
 
 // Broker is safe for concurrent use. send functions must not block.
 type Broker struct {
-	clock                              Clock
-	deskWindow, deskFallback, deadline time.Duration
+	clock      Clock
+	deskWindow time.Duration
+	deadline   time.Duration
 
 	mu        sync.Mutex
 	nextID    int
@@ -96,22 +99,36 @@ type Broker struct {
 	done      map[int]bool
 }
 
-// New makes a broker. deskWindow is how fresh the desk's presence report must be; deskFallback is
-// how long a desk prompt waits before other approvers get it; deadline bounds each request.
-func New(clock Clock, deskWindow, deskFallback, deadline time.Duration) *Broker {
+// New makes a broker. deskWindow is how fresh the desk's presence report must be; deadline
+// bounds each request.
+func New(clock Clock, deskWindow, deadline time.Duration) *Broker {
 	return &Broker{
-		clock: clock, deskWindow: deskWindow, deskFallback: deskFallback, deadline: deadline,
+		clock: clock, deskWindow: deskWindow, deadline: deadline,
 		approvers: map[int]*approver{}, pending: map[int]*pending{}, done: map[int]bool{},
 	}
 }
 
-// AddApprover registers an approver client. The returned remove func unregisters it.
+// AddApprover registers an approver client and sends it every prompt still open, lowest request
+// id first, so an approver that connects late or reconnects never misses one. The returned remove
+// func unregisters it.
 func (b *Broker) AddApprover(channel string, send func(any) error) (int, func()) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.nextID++
 	id := b.nextID
-	b.approvers[id] = &approver{id: id, channel: channel, send: send}
+	a := &approver{id: id, channel: channel, send: send}
+	b.approvers[id] = a
+	// finish removes a request from pending under the same lock, so everything here is still open
+	var open []*pending
+	for _, pend := range b.pending {
+		pend.delivered[id] = true
+		open = append(open, pend)
+	}
+	sort.Slice(open, func(i, j int) bool { return open[i].p.ID < open[j].p.ID })
+	b.mu.Unlock()
+
+	for _, pend := range open {
+		b.deliver([]*approver{a}, pend.p)
+	}
 	return id, func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -154,8 +171,9 @@ func (b *Broker) sortedLocked() []*approver {
 	return out
 }
 
-// Ask sends p to the approvers chosen by the routing rules and waits for an answer, a timeout,
-// or ctx. It returns the answer, the channel that answered, and an error.
+// Ask sends p to every connected approver at once and waits for an answer, a timeout, or ctx.
+// Approvers that connect later get p from AddApprover while it is still open.
+// It returns the answer, the channel that answered, and an error.
 func (b *Broker) Ask(ctx context.Context, p Prompt) (string, string, error) {
 	b.mu.Lock()
 	if len(b.pending) >= MaxPending {
@@ -168,46 +186,37 @@ func (b *Broker) Ask(ctx context.Context, p Prompt) (string, string, error) {
 	}
 	pend := &pending{p: p, delivered: map[int]bool{}, out: make(chan result, 1)}
 	b.pending[p.ID] = pend
-	active := b.deskActiveLocked(b.clock.Now())
 	var targets []*approver
 	for _, a := range b.sortedLocked() {
-		if !active || a.channel == "desk" {
-			targets = append(targets, a)
-			pend.delivered[a.id] = true
-		}
+		targets = append(targets, a)
+		pend.delivered[a.id] = true
 	}
 	b.mu.Unlock()
 
-	// timers are registered before anything is sent, so a test clock sees them
-	fallback := b.clock.After(b.deskFallback)
+	// the timer is registered before anything is sent, so a test clock sees it
 	deadline := b.clock.After(b.deadline)
 	if b.deliver(targets, p) == 0 {
 		b.finish(pend, result{err: ErrNoApprover}, "", 0)
 		r := <-pend.out
 		return r.answer, r.channel, r.err
 	}
-	for {
-		select {
-		case r := <-pend.out:
-			return r.answer, r.channel, r.err
-		case <-ctx.Done():
-			b.finish(pend, result{err: ctx.Err()}, "cancelled", 0)
-		case <-deadline:
-			b.finish(pend, result{err: ErrTimeout}, "timeout", 0)
-		case <-fallback:
-			fallback = nil
-			b.sendFallback(pend)
-			continue
-		}
-		r := <-pend.out
+	select {
+	case r := <-pend.out:
 		return r.answer, r.channel, r.err
+	case <-ctx.Done():
+		b.finish(pend, result{err: ctx.Err()}, "cancelled", 0)
+	case <-deadline:
+		b.finish(pend, result{err: ErrTimeout}, "timeout", 0)
 	}
+	r := <-pend.out
+	return r.answer, r.channel, r.err
 }
 
 func (b *Broker) deliver(targets []*approver, p Prompt) int {
 	msg := proto.Msg{Type: "prompt", ID: p.ID, Tier: p.Tier, Argv: p.Argv, Cwd: p.Cwd, Asker: p.Asker, AlwaysPattern: p.AlwaysPattern}
 	msg.Scripts = p.Scripts
 	msg.AlwaysRefusedReason = p.AlwaysRefusedReason
+	msg.UserPaths = p.UserPaths
 	if p.Stdin != nil {
 		msg.StdinPresent = true
 		msg.StdinSize = p.Stdin.Size
@@ -221,24 +230,6 @@ func (b *Broker) deliver(targets []*approver, p Prompt) int {
 		}
 	}
 	return sent
-}
-
-// sendFallback gives a prompt the desk has not answered within deskFallback to the other approvers.
-func (b *Broker) sendFallback(pend *pending) {
-	b.mu.Lock()
-	if pend.finished {
-		b.mu.Unlock()
-		return
-	}
-	var targets []*approver
-	for _, a := range b.sortedLocked() {
-		if a.channel != "desk" && !pend.delivered[a.id] {
-			pend.delivered[a.id] = true
-			targets = append(targets, a)
-		}
-	}
-	b.mu.Unlock()
-	b.deliver(targets, pend.p)
 }
 
 // finish ends a request once: it removes it, sends the result to Ask, and withdraws the prompt

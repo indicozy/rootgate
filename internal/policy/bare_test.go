@@ -8,7 +8,7 @@ import (
 )
 
 // A bare name is trusted only if the binary it resolves to is root-owned and not writable by a
-// non-root user. A user-owned binary on the secure PATH (for example /usr/bin/tool) is tier 3 and never
+// non-root user. A user-owned binary on the secure PATH (like /usr/bin/gdu here) is tier 3 and never
 // promotable.
 func TestBareUserOwnedBinaryTier3(t *testing.T) {
 	if os.Getuid() == 0 {

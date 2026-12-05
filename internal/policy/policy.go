@@ -120,12 +120,13 @@ func (p *Policy) ClassifyIn(argv []string, home, cwd string) (Tier, *Pattern) {
 	return TierAsk, nil
 }
 
-// hidden reports control, format, private-use, surrogate, or line/paragraph separator characters
-// in any of the strings. The dialog cannot show those honestly, so such a request is never tier 1 or 2.
+// hidden reports control, format, private-use, surrogate, combining or enclosing mark, or line/paragraph
+// separator characters in any of the strings. The dialog cannot show those honestly (a mark attaches to
+// the character before it), so such a request is never tier 1 or 2.
 func hidden(ss []string) bool {
 	for _, s := range ss {
 		for _, r := range s {
-			if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs) || r == 0x2028 || r == 0x2029 {
+			if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Mn, unicode.Me) || r == 0x2028 || r == 0x2029 {
 				return true
 			}
 		}

@@ -20,7 +20,7 @@ func TestKnownVerbsGeneralize(t *testing.T) {
 		{[]string{"dnf", "clean", "all"}, "dnf clean all"},
 		{[]string{"dnf", "-y", "install", "ripgrep"}, "dnf -y install <pkg>..."},
 		{[]string{"dnf5", "repolist"}, "dnf5 repolist"},
-		{[]string{"systemctl", "is-active", "example.service"}, "systemctl is-active example.service"},
+		{[]string{"systemctl", "is-active", "tg-bridge.service"}, "systemctl is-active tg-bridge.service"},
 		{[]string{"systemctl", "daemon-reload"}, "systemctl daemon-reload"},
 		{[]string{"flatpak", "install", "org.gnome.Calculator"}, "flatpak install <pkg>..."},
 		{[]string{"flatpak", "list"}, "flatpak list"},

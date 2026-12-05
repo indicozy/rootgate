@@ -12,7 +12,6 @@ import (
 
 const (
 	testWindow   = 30 * time.Second
-	testFallback = 60 * time.Second
 	testDeadline = 8 * time.Minute
 )
 
@@ -126,12 +125,13 @@ func prompt(id, tier int, always string) Prompt {
 	return Prompt{ID: id, Tier: tier, Argv: []string{"echo", "hi"}, Cwd: "/tmp", Asker: "myproject / claude", AlwaysPattern: always}
 }
 
-func TestDeskActiveGetsPromptOnly(t *testing.T) {
+// With the desk active, the desk and Telegram both get the prompt at once, not after a fallback.
+func TestEveryApproverGetsPromptAtOnce(t *testing.T) {
 	clk := newFakeClock()
-	b := New(clk, testWindow, testFallback, testDeadline)
+	b := New(clk, testWindow, testDeadline)
 	desk, tg := newApprover(), newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
-	b.AddApprover("telegram", tg.send)
+	tid, _ := b.AddApprover("telegram", tg.send)
 	b.Presence(did, 12*time.Second, false)
 
 	ch := askAsync(b, context.Background(), prompt(1, 2, "echo hi"))
@@ -139,30 +139,36 @@ func TestDeskActiveGetsPromptOnly(t *testing.T) {
 	if m.AlwaysPattern != "echo hi" || m.Asker != "myproject / claude" {
 		t.Errorf("prompt fields: %+v", m)
 	}
-	silent(t, tg)
-	if err := b.Answer(did, 1, "once"); err != nil {
+	expect(t, tg, "prompt")
+	if err := b.Answer(tid, 1, "once"); err != nil {
 		t.Fatal(err)
 	}
 	r := waitResult(t, ch)
-	if r.answer != "once" || r.channel != "desk" || r.err != nil {
+	if r.answer != "once" || r.channel != "telegram" || r.err != nil {
 		t.Errorf("got %+v", r)
 	}
-	silent(t, tg)
+	if w := expect(t, desk, "withdraw"); w.Outcome != "answered-elsewhere" {
+		t.Errorf("desk withdraw outcome %q, want answered-elsewhere", w.Outcome)
+	}
+	if w := expect(t, tg, "withdraw"); w.Outcome != "approved" {
+		t.Errorf("answerer withdraw outcome %q, want approved", w.Outcome)
+	}
 }
 
-func TestDeskFallbackAfter60s(t *testing.T) {
-	clk := newFakeClock()
-	b := New(clk, testWindow, testFallback, testDeadline)
-	desk, tg := newApprover(), newApprover()
+// Telegram connects after the request started: it gets the open prompt at once, and can answer it.
+func TestLateApproverGetsPendingPromptOnConnect(t *testing.T) {
+	b := New(newFakeClock(), testWindow, testDeadline)
+	desk := newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
-	tid, _ := b.AddApprover("telegram", tg.send)
 	b.Presence(did, 5*time.Second, false)
 
 	ch := askAsync(b, context.Background(), prompt(2, 2, "echo hi"))
-	expect(t, desk, "prompt")
-	silent(t, tg)
-	clk.Advance(60 * time.Second)
-	expect(t, tg, "prompt")
+	expect(t, desk, "prompt") // the request has started once the desk has its prompt
+	tg := newApprover()
+	tid, _ := b.AddApprover("telegram", tg.send)
+	if m := expect(t, tg, "prompt"); m.ID != 2 {
+		t.Fatalf("telegram got prompt %d, want 2", m.ID)
+	}
 	if err := b.Answer(tid, 2, "deny"); err != nil {
 		t.Fatal(err)
 	}
@@ -176,8 +182,40 @@ func TestDeskFallbackAfter60s(t *testing.T) {
 	}
 }
 
+// The desk drops its connection with a prompt open and reconnects: the new connection gets the
+// open prompt, answers it, and a prompt that already finished is not sent again.
+func TestReconnectedApproverGetsPendingPrompt(t *testing.T) {
+	b := New(newFakeClock(), testWindow, testDeadline)
+	desk := newApprover()
+	did, remove := b.AddApprover("desk", desk.send)
+	b.Presence(did, 5*time.Second, false)
+
+	ch := askAsync(b, context.Background(), prompt(4, 2, "echo hi"))
+	expect(t, desk, "prompt")
+	remove()
+
+	desk2 := newApprover()
+	d2, _ := b.AddApprover("desk", desk2.send)
+	b.Presence(d2, 5*time.Second, false)
+	if m := expect(t, desk2, "prompt"); m.ID != 4 {
+		t.Fatalf("reconnected desk got prompt %d, want 4", m.ID)
+	}
+	if err := b.Answer(d2, 4, "once"); err != nil {
+		t.Fatal(err)
+	}
+	r := waitResult(t, ch)
+	if r.answer != "once" || r.channel != "desk" {
+		t.Errorf("got %+v", r)
+	}
+	expect(t, desk2, "withdraw")
+
+	tg := newApprover()
+	b.AddApprover("telegram", tg.send)
+	silent(t, tg)
+}
+
 func TestNoApproverFailsFast(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	_, _, err := b.Ask(context.Background(), prompt(3, 2, "echo hi"))
 	if !errors.Is(err, ErrNoApprover) {
 		t.Errorf("got %v, want ErrNoApprover", err)
@@ -186,7 +224,7 @@ func TestNoApproverFailsFast(t *testing.T) {
 
 func TestTimeout8min(t *testing.T) {
 	clk := newFakeClock()
-	b := New(clk, testWindow, testFallback, testDeadline)
+	b := New(clk, testWindow, testDeadline)
 	desk := newApprover()
 	b.AddApprover("desk", desk.send)
 
@@ -203,7 +241,7 @@ func TestTimeout8min(t *testing.T) {
 }
 
 func TestCancelWithdraws(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	desk := newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -223,11 +261,10 @@ func TestCancelWithdraws(t *testing.T) {
 }
 
 func TestFirstAnswerWins(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	desk, tg := newApprover(), newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	tid, _ := b.AddApprover("telegram", tg.send)
-	// no presence: desk is not active, so both get the prompt at once
 	ch := askAsync(b, context.Background(), prompt(6, 2, "echo hi"))
 	expect(t, desk, "prompt")
 	expect(t, tg, "prompt")
@@ -247,7 +284,7 @@ func TestFirstAnswerWins(t *testing.T) {
 }
 
 func TestTier3RejectsAlways(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	desk := newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	ch := askAsync(b, context.Background(), prompt(7, 3, ""))
@@ -263,7 +300,7 @@ func TestTier3RejectsAlways(t *testing.T) {
 
 // No generalizable pattern (refused by policy) means no "Allow always" at all.
 func TestEmptyAlwaysPatternRejectsAlways(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	desk := newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	ch := askAsync(b, context.Background(), prompt(8, 2, ""))
@@ -282,7 +319,7 @@ func TestEmptyAlwaysPatternRejectsAlways(t *testing.T) {
 
 func TestStalePresenceNotActive(t *testing.T) {
 	clk := newFakeClock()
-	b := New(clk, testWindow, testFallback, testDeadline)
+	b := New(clk, testWindow, testDeadline)
 	desk, tg := newApprover(), newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	tid, _ := b.AddApprover("telegram", tg.send)
@@ -299,7 +336,7 @@ func TestStalePresenceNotActive(t *testing.T) {
 }
 
 func TestLockedDeskNotActive(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	desk, tg := newApprover(), newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	b.AddApprover("telegram", tg.send)
@@ -312,7 +349,7 @@ func TestLockedDeskNotActive(t *testing.T) {
 }
 
 func TestNotDeliveredAndBadAnswer(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	desk := newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	ch := askAsync(b, context.Background(), prompt(11, 2, "echo hi"))
@@ -331,7 +368,7 @@ func TestNotDeliveredAndBadAnswer(t *testing.T) {
 
 // At most MaxPending prompts are open at once; the next request fails at once.
 func TestPendingCap(t *testing.T) {
-	b := New(newFakeClock(), testWindow, testFallback, testDeadline)
+	b := New(newFakeClock(), testWindow, testDeadline)
 	desk := newApprover()
 	did, _ := b.AddApprover("desk", desk.send)
 	var chans []<-chan askResult

@@ -25,6 +25,9 @@ var (
 	errTargetChanged = errors.New("target changed since approval")
 	errScriptTooBig  = errors.New("script too large to show (over 64 KiB): put it in a root-owned file")
 	errScriptBinary  = errors.New("script is binary (not valid UTF-8): put it in a root-owned file")
+	// errNotRegularScript: an operand that exists but is a directory, fifo, socket or device. A directory
+	// runs its __main__.py unseen, and the others cannot be read in full, so none is shown or run.
+	errNotRegularScript = errors.New("only a regular script file can be shown and run")
 )
 
 // interpreterName: programs that run a script named as an operand.
@@ -63,8 +66,12 @@ func prepareScripts(argv []string, cwd string) ([]scriptRef, error) {
 			p = filepath.Join(cwd, p)
 		}
 		st, err := os.Stat(p)
-		if err != nil || !st.Mode().IsRegular() {
-			continue
+		if err != nil {
+			continue // not there: the interpreter reports it
+		}
+		if !st.Mode().IsRegular() {
+			releaseScripts(refs)
+			return nil, errNotRegularScript
 		}
 		if policy.RootOwnedPath(p) {
 			refs = append(refs, scriptRef{index: i, path: p, ident: policy.FileIdent(st)})

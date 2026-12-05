@@ -822,3 +822,25 @@ func TestPromptCarriesAlwaysRefusedReason(t *testing.T) {
 	a.send(t, proto.Msg{Type: "answer", ID: pr.ID, Answer: "deny"})
 	wait(t, ch)
 }
+
+// The prompt lists the path operands a non-root user can change, existing or not, so the desk can
+// warn that the session could redirect them while the command runs.
+func TestPromptCarriesUserPaths(t *testing.T) {
+	dir := cwdOf(t)
+	e := start(t, "", nil)
+	a := connectApprover(t, e, "desk")
+	ch, _ := startRun(t, e, proto.Msg{Argv: []string{"cp", "-r", "tree", "out"}, Cwd: dir})
+	pr := a.until(t, "prompt")
+	want := []string{filepath.Join(dir, "tree"), filepath.Join(dir, "out")}
+	for _, w := range want {
+		found := false
+		for _, p := range pr.UserPaths {
+			found = found || p == w
+		}
+		if !found {
+			t.Errorf("user_paths = %v, want %s", pr.UserPaths, w)
+		}
+	}
+	a.send(t, proto.Msg{Type: "answer", ID: pr.ID, Answer: "deny"})
+	wait(t, ch)
+}

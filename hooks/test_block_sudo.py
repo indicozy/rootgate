@@ -71,7 +71,7 @@ ALLOWED = [
     "rootgate dnf install x",
     "ls -la",
     "rootgate powermode default",
-    "rootgate systemctl restart example.service",
+    "rootgate systemctl restart tg-bridge.service",
     "git status && make test",
 ]
 

@@ -202,7 +202,12 @@ func (w Word) one(a string, e env, first bool) bool {
 		}
 		return a == w.lit
 	case kPkg:
-		return !strings.HasPrefix(a, "-") && rePkg.MatchString(a) && !strings.Contains(a, "/") && !packageFileSuffix(a)
+		if strings.HasPrefix(a, "-") || !rePkg.MatchString(a) || strings.Contains(a, "/") || packageFileSuffix(a) {
+			return false
+		}
+		// a block pattern (deny, never_promote) still matches what it would block; an allow pattern
+		// does not take a name that could mean a path in the cwd
+		return e.failClosed || pkgNameOK(a, e.cwd) == nil
 	case kUnit:
 		return !strings.HasPrefix(a, "-") && reUnit.MatchString(a)
 	case kMode:

@@ -70,7 +70,7 @@ func GeneralizeIn(argv []string, home, cwd string) (Pattern, error) {
 	base := filepath.Base(norm[0])
 	if _, table := verbTable[base]; table {
 		// a known command: its subcommand and operands are checked by the verb table
-		tw, err := tableWords(base, args)
+		tw, err := tableWords(base, args, cwd)
 		if err != nil {
 			return Pattern{}, err
 		}

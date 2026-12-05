@@ -21,7 +21,7 @@ func TestTypedAndSubcommandOperandsAllowed(t *testing.T) {
 	for _, argv := range [][]string{
 		{"dnf", "install", "ripgrep"},
 		{"dnf", "upgrade"},
-		{"systemctl", "restart", "example.service"},
+		{"systemctl", "restart", "tg-bridge.service"},
 		{"chmod", "600", "/etc/example.conf"},
 	} {
 		if _, err := GeneralizeIn(argv, "/home/test", "/"); err != nil {
@@ -49,7 +49,7 @@ func TestSubcommandWordScopedToCommand(t *testing.T) {
 	}
 	for _, argv := range [][]string{
 		{"dnf", "install", "ripgrep"},
-		{"systemctl", "restart", "example.service"},
+		{"systemctl", "restart", "tg-bridge.service"},
 	} {
 		if _, err := GeneralizeIn(argv, "/home/test", "/"); err != nil {
 			t.Errorf("GeneralizeIn(%q): %v", argv, err)

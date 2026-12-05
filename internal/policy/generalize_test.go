@@ -14,14 +14,14 @@ func TestGeneralize(t *testing.T) {
 	}{
 		{[]string{"dnf", "install", "ripgrep", "fd-find"}, "dnf install <pkg>..."},
 		{[]string{"dnf", "install", "-y", "ripgrep"}, "dnf install -y <pkg>..."},
-		{[]string{"systemctl", "restart", "example.service"}, "systemctl restart example.service"},
+		{[]string{"systemctl", "restart", "tg-bridge.service"}, "systemctl restart tg-bridge.service"},
 		{[]string{"systemctl", "restart", "a.service", "b.service"}, "systemctl restart a.service b.service"},
-		{[]string{"chmod", "600", "/etc/example.env"}, "chmod 600 /etc/example.env"},
+		{[]string{"chmod", "600", "/etc/tg-bridge.env"}, "chmod 600 /etc/tg-bridge.env"},
 		{[]string{"nice", "-n", "19", "dnf", "upgrade"}, "dnf upgrade"},
 		{[]string{"/opt/dnf", "remove", "htop"}, "/opt/dnf remove <pkg>..."},
 	}
 	for _, tc := range tests {
-		got, err := GeneralizeIn(tc.argv, "/home/user", "/")
+		got, err := GeneralizeIn(tc.argv, "/home/owner", "/")
 		if err != nil {
 			t.Fatalf("Generalize(%q): %v", tc.argv, err)
 		}
@@ -30,7 +30,7 @@ func TestGeneralize(t *testing.T) {
 		}
 		// the generalized pattern must match the normalized argv it came from
 		norm, _ := normalize(tc.argv)
-		if !got.Match(norm, "/home/user") {
+		if !got.Match(norm, "/home/owner") {
 			t.Errorf("generalized %q does not match its own argv %q", got.Raw, norm)
 		}
 	}
@@ -51,16 +51,16 @@ func TestGeneralizedNeverCoversTier3(t *testing.T) {
 	}
 	for _, argv := range examples {
 		pol := seed(t)
-		tier, _ := pol.Classify(argv, "/home/user")
+		tier, _ := pol.Classify(argv, "/home/owner")
 		if tier != TierAlwaysAsk {
 			t.Fatalf("example %q is tier %v, want 3", argv, tier)
 		}
-		g, err := GeneralizeIn(argv, "/home/user", "/")
+		g, err := GeneralizeIn(argv, "/home/owner", "/")
 		if err != nil {
 			continue // refused: nothing is promoted, so nothing can widen
 		}
 		pol.Always = append(pol.Always, g)
-		if got, _ := pol.Classify(argv, "/home/user"); got != TierAlwaysAsk {
+		if got, _ := pol.Classify(argv, "/home/owner"); got != TierAlwaysAsk {
 			t.Errorf("after promoting %q, argv is tier %v, want 3", g.Raw, got)
 		}
 	}
@@ -86,7 +86,7 @@ func TestGeneralizeRefusesInjection(t *testing.T) {
 		{"ls", "file..."},
 	}
 	for _, argv := range bad {
-		if _, err := GeneralizeIn(argv, "/home/user", "/"); err == nil {
+		if _, err := GeneralizeIn(argv, "/home/owner", "/"); err == nil {
 			t.Errorf("Generalize(%q): want refusal, got a pattern", argv)
 		}
 	}
@@ -97,13 +97,13 @@ func TestGeneralizedRoundTrip(t *testing.T) {
 	argvs := [][]string{
 		{"dnf", "install", "ripgrep", "fd-find"},
 		{"dnf", "install", "-y", "ripgrep"},
-		{"systemctl", "restart", "example.service"},
-		{"chmod", "600", "/etc/example.env"},
+		{"systemctl", "restart", "tg-bridge.service"},
+		{"chmod", "600", "/etc/tg-bridge.env"},
 		{"nice", "-n", "19", "dnf", "upgrade"},
 		{"/opt/dnf", "remove", "htop"},
 	}
 	for _, argv := range argvs {
-		g, err := GeneralizeIn(argv, "/home/user", "/")
+		g, err := GeneralizeIn(argv, "/home/owner", "/")
 		if err != nil {
 			t.Fatalf("Generalize(%q): %v", argv, err)
 		}

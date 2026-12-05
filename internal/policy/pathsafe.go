@@ -18,9 +18,19 @@ var cwdCommands = map[string]bool{
 
 var rePyVersioned = regexp.MustCompile(`^python[0-9.]*$`)
 
-// packageFileSuffix: a package argument with one of these is a file, not a package name.
+// packageFileSuffixes are the bundle, repo and image files a package manager installs from a file.
+var packageFileSuffixes = []string{".rpm", ".deb", ".whl", ".flatpak", ".flatpakref", ".flatpakrepo", ".snap", ".appimage"}
+
+// packageFileSuffix: a package argument with one of these is a file, not a package name. The test
+// ignores case, so x.AppImage and x.appimage are both files.
 func packageFileSuffix(a string) bool {
-	return strings.HasSuffix(a, ".rpm") || strings.HasSuffix(a, ".deb") || strings.HasSuffix(a, ".whl")
+	low := strings.ToLower(a)
+	for _, s := range packageFileSuffixes {
+		if strings.HasSuffix(low, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // cwdSensitive refuses a command that reads the working directory or names a relative path.
@@ -60,14 +70,59 @@ func cwdSensitive(argv []string, cwd string) error {
 	return nil
 }
 
-// writablePaths refuses promotion when an argv element names an existing path that is not owned
-// by root, or whose file or any parent directory a non-root user can write (checked up to /).
-// A path that does not exist yet is checked from its nearest existing ancestor, because a later
-// file created there could be substituted. A bare name that does not exist is ignored (it may be
-// an option value or a package name).
+// userControlled is the one predicate for a path a non-root user controls: the name itself is owned by a
+// non-root uid (lstat, so a symlink's own owner counts), or the file it resolves to is, or a directory on
+// the way to it is writable by a non-root uid (writableChain). A root-owned file at mode 0644 under a
+// root-owned chain is not controlled; a user-owned file is, whatever its mode.
+func userControlled(abs string, writableChain func(string) bool) bool {
+	if ls, err := os.Lstat(abs); err == nil && uidOf(ls) != 0 {
+		return true
+	}
+	r := resolve(abs)
+	if st, err := os.Stat(r); err == nil && uidOf(st) != 0 {
+		return true
+	}
+	return writableChain(r)
+}
+
+// writablePaths refuses promotion when UserPaths names any path operand: a path, or a directory on
+// the way to it, that a non-root user can write.
 func writablePaths(argv []string, cwd string) error {
-	for _, a := range argv {
+	if p := userPathOperands(argv, cwd); len(p) > 0 {
+		return errCwd("a path on the way to " + p[0] + " can be written by a user, so root would run whatever that user does there")
+	}
+	return nil
+}
+
+// UserPaths lists, as absolute paths, the path operands of argv that a non-root user can change:
+// the path itself, or a directory above it up to /, is writable by a non-root uid. A destination
+// that does not exist yet counts through its nearest existing ancestor. Root-owned paths in
+// root-owned directories are not listed. Options, the mode of chmod and the names of table commands
+// (dnf, systemctl, flatpak) are not paths. A relative name needs a cwd to be located.
+func UserPaths(argv []string, cwd string) []string {
+	norm, ok := normalize(argv)
+	if !ok || len(norm) == 0 {
+		norm = argv
+	}
+	return userPathOperands(norm, cwd)
+}
+
+// userPathOperands is UserPaths for argv already normalized. A bare name that does not exist yet is
+// a path (a destination such as out in cp -r tree out), except for a table command's words and
+// chmod's mode.
+func userPathOperands(argv []string, cwd string) []string {
+	if len(argv) == 0 {
+		return nil
+	}
+	base := filepath.Base(argv[0])
+	_, table := verbTable[base]
+	var out []string
+	seen := map[string]bool{}
+	for _, a := range argv[1:] {
 		for _, c := range candidates(a) {
+			if strings.HasPrefix(c, "-") && !strings.Contains(c, "/") {
+				continue // an option
+			}
 			abs := c
 			if !filepath.IsAbs(c) {
 				if cwd == "" {
@@ -75,22 +130,16 @@ func writablePaths(argv []string, cwd string) error {
 				}
 				abs = filepath.Join(cwd, c)
 			}
-			resolved := resolve(abs)
-			st, err := os.Stat(resolved)
-			if err != nil && !strings.Contains(c, "/") {
-				continue
+			if !strings.Contains(c, "/") && !exists(abs) && (table || (base == "chmod" && reMode.MatchString(c))) {
+				continue // a package, unit or mode word, not a file yet
 			}
-			if err == nil {
-				if sys, ok := st.Sys().(*syscall.Stat_t); !ok || sys.Uid != 0 {
-					return errCwd("the file is owned by a user, so root would run whatever that user later writes there")
-				}
-			}
-			if chainWritable(resolved) {
-				return errCwd("a directory on the way to " + c + " can be written by a user")
+			if userControlled(abs, chainWritable) && !seen[abs] {
+				seen[abs] = true
+				out = append(out, abs)
 			}
 		}
 	}
-	return nil
+	return out
 }
 
 // candidates are the argument itself and the value after '=' (--opt=value, if=/dev/x).

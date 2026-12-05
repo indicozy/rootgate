@@ -21,8 +21,8 @@ func TestRefusedOptionsNotPromotable(t *testing.T) {
 		{"dnf", "--cacheonly", "install", "ripgrep"},
 		{"dnf", "--forcearch=x", "install", "ripgrep"},
 		{"dnf5", "--setopt=reposdir=rel", "repolist"},
-		{"systemctl", "--machine=x", "restart", "example.service"},
-		{"systemctl", "--user", "restart", "example.service"},
+		{"systemctl", "--machine=x", "restart", "tg-bridge.service"},
+		{"systemctl", "--user", "restart", "tg-bridge.service"},
 		{"flatpak", "install", "--user", "org.gnome.Calculator"},
 		{"flatpak", "install", "--installation=x", "org.gnome.Calculator"},
 	} {
@@ -46,8 +46,8 @@ func TestAllowedOptionsPromote(t *testing.T) {
 		{[]string{"dnf", "install", "--assumeyes", "--refresh", "ripgrep"}, "dnf install --assumeyes --refresh <pkg>..."},
 		{[]string{"dnf", "install", "-q", "--best", "--nodocs", "ripgrep"}, "dnf install -q --best --nodocs <pkg>..."},
 		{[]string{"dnf", "install", "--allowerasing", "ripgrep"}, "dnf install --allowerasing <pkg>..."},
-		{[]string{"systemctl", "restart", "--now", "example.service"}, "systemctl restart --now example.service"},
-		{[]string{"systemctl", "restart", "--no-block", "example.service"}, "systemctl restart --no-block example.service"},
+		{[]string{"systemctl", "restart", "--now", "tg-bridge.service"}, "systemctl restart --now tg-bridge.service"},
+		{[]string{"systemctl", "restart", "--no-block", "tg-bridge.service"}, "systemctl restart --no-block tg-bridge.service"},
 		{[]string{"flatpak", "install", "--system", "-y", "org.gnome.Calculator"}, "flatpak install --system -y <pkg>..."},
 		{[]string{"flatpak", "install", "--noninteractive", "org.gnome.Calculator"}, "flatpak install --noninteractive <pkg>..."},
 	} {

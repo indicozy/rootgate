@@ -68,7 +68,7 @@ func TestClassify(t *testing.T) {
 		{[]string{"chmod", "-R", "755", "/x"}, TierAlwaysAsk},
 		{[]string{"sudo", "ls"}, TierAlwaysAsk},
 		{[]string{"echo", "hi"}, TierAsk},
-		{[]string{"systemctl", "restart", "example.service"}, TierAsk},
+		{[]string{"systemctl", "restart", "tg-bridge.service"}, TierAsk},
 		{[]string{"env", "-S", "rm -rf /"}, TierAlwaysAsk},
 		{[]string{"nice", "--bogus", "rm", "-rf", "/"}, TierAlwaysAsk},
 		{[]string{"timeout", "-k", "5", "rm", "-rf", "/"}, TierAlwaysAsk},

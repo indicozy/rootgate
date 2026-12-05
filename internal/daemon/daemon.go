@@ -55,7 +55,6 @@ const (
 	DefaultFirstLine    = 10 * time.Second
 	DefaultWriteTimeout = 30 * time.Second
 	deskWindow          = 30 * time.Second
-	deskFallback        = 60 * time.Second
 	securePath          = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
@@ -98,7 +97,7 @@ func Serve(ctx context.Context, cfg Config) error {
 	d := &Daemon{
 		cfg:  cfg,
 		home: cfg.OwnerHome,
-		brk:  broker.New(broker.RealClock{}, deskWindow, deskFallback, cfg.Deadline),
+		brk:  broker.New(broker.RealClock{}, deskWindow, cfg.Deadline),
 		log:  &audit.Logger{Path: cfg.LogPath},
 		pol:  pol,
 	}
@@ -266,7 +265,7 @@ func (d *Daemon) handleRequest(c *net.UnixConn) {
 	})
 }
 
-// handleApprover serves one approver client. ACCEPTED LIMIT (see Limits in the README): any
+// handleApprover serves one approver client. ACCEPTED LIMIT (design spec, owner's decision): any
 // process running as the owner can connect here as "desk" and approve its own request. The owner
 // chose taps and clicks over codes; on X11 the same uid can click the dialog anyway. This is not
 // a bug to fix in the daemon. What we do is make it visible: every hello is written to the audit

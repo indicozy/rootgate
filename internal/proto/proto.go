@@ -53,6 +53,9 @@ type Msg struct {
 	Scripts []ScriptInfo `json:"scripts,omitempty"`
 	// AlwaysRefusedReason says, in plain words, why "Allow always" is not offered
 	AlwaysRefusedReason string `json:"always_refused_reason,omitempty"`
+	// UserPaths are the path operands (absolute) that a non-root user can change, existing or not:
+	// the session could redirect them while the command runs
+	UserPaths []string `json:"user_paths,omitempty"`
 }
 
 // ScriptInfo is a script an interpreter will run, bound by its content.
