@@ -47,6 +47,8 @@ fi
 install -m 0644 "$WORK/src/packaging/rootgated.service" /etc/systemd/system/rootgated.service
 systemctl daemon-reload
 systemctl enable --now rootgated
+# enable --now does not restart a running daemon, so an upgrade would keep the old binary.
+systemctl restart rootgated
 
 echo "install.sh: installed commit $HASH"
 sha256sum /usr/local/sbin/rootgated /usr/local/bin/rootgate /usr/local/bin/rootgate-desk
@@ -54,8 +56,8 @@ cat <<MSG
 
 Add this line to ~/.config/i3/config yourself, then reload i3:
     exec --no-startup-id rootgate-desk
-Start the desk dialog now without waiting for i3:
-    rootgate-desk &
+Start the desk dialog now without waiting for i3 (after an upgrade, restart it first):
+    pkill -f rootgate-desk; rootgate-desk &
 Check the setup:
     rootgate doctor
 MSG
